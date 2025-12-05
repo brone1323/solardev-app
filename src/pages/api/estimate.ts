@@ -1,21 +1,50 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 
-const PRICE_PER_WATT = 3.0;            // $/W – tune per market
-const PANEL_WATT = 430;                // module wattage
-const AC_TO_DC_RATIO = 0.9;            // AC ≈ 0.9 × DC
-const ONTARIO_REBATE_PER_KW_AC = 860;  // Save-on-Energy PV prescriptive
-const FEDERAL_ITC_RATE = 0.20;         // 20% refundable credit
-const DEFAULT_RATE_PER_KWH = 0.20;     // $/kWh – tweak based on utility
-const KWH_PER_KW_YEAR = 1300;          // production factor
+// --- CONFIG CONSTANTS ---
+
+// Your turnkey price per watt DC ($/W)
+const PRICE_PER_WATT = 3.0;
+
+// Panel wattage (use whatever you typically install)
+const PANEL_WATT = 430;
+
+// AC/DC ratio (AC size ≈ DC size × this)
+const AC_TO_DC_RATIO = 0.9;
+
+// Ontario Save On Energy PV prescriptive rebate ($/kW AC)
+const ONTARIO_REBATE_PER_KW_AC = 860;
+
+// Federal refundable ITC rate
+const FEDERAL_ITC_RATE = 0.20;
+
+// Default energy rate if user doesn't override ($/kWh)
+const DEFAULT_RATE_PER_KWH = 0.20;
+
+// Production factor for your region (kWh per kW DC per year)
+const KWH_PER_KW_YEAR = 1300;
+
+// --- REQUEST BODY TYPE ---
 
 type EstimateRequestBody = {
   address?: string;
-  systemSizeKw?: number;
-  monthlyBill?: number;      // user’s average monthly bill in $
-  ratePerKwh?: number;       // optional override, $/kWh
+  systemSizeKw?: number;   // optional direct size
+  monthlyBill?: number;    // user’s average monthly bill in $
+  ratePerKwh?: number;     // optional override, $/kWh
 };
 
+// --- API HANDLER ---
+
 export default function handler(req: NextApiRequest, res: NextApiResponse) {
+  // CORS headers so WordPress (and others) can call this API
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+
+  if (req.method === "OPTIONS") {
+    // Preflight request for CORS
+    return res.status(200).end();
+  }
+
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Use POST" });
   }
@@ -33,17 +62,19 @@ export default function handler(req: NextApiRequest, res: NextApiResponse) {
     let sizeKw: number | undefined = undefined;
 
     if (typeof systemSizeKw === "number" && systemSizeKw > 0) {
-      // direct size provided (fallback option)
+      // Direct size given (fallback option)
       sizeKw = systemSizeKw;
     } else if (typeof monthlyBill === "number" && monthlyBill > 0) {
+      // Derive size from bill
       const rate =
-        ratePerKwh && ratePerKwh > 0 ? ratePerKwh : DEFAULT_RATE_PER_KWH;
+        typeof ratePerKwh === "number" && ratePerKwh > 0
+          ? ratePerKwh
+          : DEFAULT_RATE_PER_KWH;
 
-      // monthly kWh = bill / rate
       const monthlyKwh = monthlyBill / rate;
       const annualKwh = monthlyKwh * 12;
 
-      // DC system size to offset ~100% of usage
+      // DC system size (kW) to offset ~100% of usage
       sizeKw = annualKwh / KWH_PER_KW_YEAR;
     }
 
@@ -63,21 +94,25 @@ export default function handler(req: NextApiRequest, res: NextApiResponse) {
     const grossCost = systemWatts * PRICE_PER_WATT;
 
     const ontarioRebate = systemKwAc * ONTARIO_REBATE_PER_KW_AC;
-    const federalItc = Math.max(
-      (grossCost - ontarioRebate) * FEDERAL_ITC_RATE,
-      0
-    );
+
+    const federalItcBase = Math.max(grossCost - ontarioRebate, 0);
+    const federalItc = federalItcBase * FEDERAL_ITC_RATE;
+
     const netCost = Math.max(grossCost - ontarioRebate - federalItc, 0);
 
-    // Simple estimate of annual kWh production from the system
     const estimatedAnnualKwh = sizeKw * KWH_PER_KW_YEAR;
+
+    // --- 3) Response payload ---
 
     return res.status(200).json({
       address,
       inputs: {
         systemSizeKw: sizeKw,
-        monthlyBill: monthlyBill ?? null,
-        ratePerKwh: ratePerKwh ?? DEFAULT_RATE_PER_KWH,
+        monthlyBill: typeof monthlyBill === "number" ? monthlyBill : null,
+        ratePerKwh:
+          typeof ratePerKwh === "number" && ratePerKwh > 0
+            ? ratePerKwh
+            : DEFAULT_RATE_PER_KWH,
         kwhPerKwYear: KWH_PER_KW_YEAR,
         acDcRatio: AC_TO_DC_RATIO,
       },
@@ -93,7 +128,7 @@ export default function handler(req: NextApiRequest, res: NextApiResponse) {
       },
     });
   } catch (error) {
-    console.error(error);
+    console.error("Estimate API error:", error);
     return res.status(500).json({ error: "Server error" });
   }
 }
